@@ -848,6 +848,13 @@ select {
   border-radius: 15px;
   margin: 10px 0;
 }
+/* Said quietly, under the answer that has just arrived, rather than as a
+   banner across the top. It is a courtesy, not a countdown. */
+.demo-note {
+  font-size: 13px;
+  margin: 10px 0 0;
+  opacity: 0.65;
+}
 .error-message button {
   display: block;
   text-decoration: underline;

@@ -72,6 +72,8 @@ export default function App() {
   const [sources, setSources] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  // null while signed in, a number once the server has answered a free search.
+  const [demoLeft, setDemoLeft] = useState(null);
   const conversationId = useRef(null);
   const requestId = useRef(0);
   const lastParams = useRef({});
@@ -174,11 +176,8 @@ export default function App() {
   }
   async function send(text, options = {}) {
     if (!text?.trim() || loading) return;
-    if (!profile || !token) {
-      pendingSearch.current = { text, options };
-      setAccountOpen(true);
-      return;
-    }
+    // No account needed to search. Olio asks for one when the free searches
+    // run out, which is after the visitor has seen it work rather than before.
     go("chat");
     const id = ++requestId.current;
     const previous = options.fresh ? [] : messages;
@@ -221,6 +220,7 @@ export default function App() {
         token,
       );
       if (id !== requestId.current) return;
+      setDemoLeft(typeof data.demoRemaining === "number" ? data.demoRemaining : null);
       // null products means the agent decided this was conversation, not a
       // search. Keep whatever is on screen instead of blanking the shortlist.
       const searched = Array.isArray(data.products);
@@ -255,16 +255,22 @@ export default function App() {
       );
     } catch (err) {
       if (id === requestId.current) {
-        if (err.status === 401) {
+        if (err.status === 401 || err.status === 429) {
           pendingSearch.current = {
             text,
             options: { ...options, retry: true },
           };
           setAccountOpen(true);
         }
+        if (err.status === 429) setDemoLeft(0);
         setError(err.message);
-        setResults([]);
-        setNoMatch(false);
+        // A spent allowance is not a failed search. Blanking the grid would
+        // take away the results that earned the account they are being asked
+        // for, which is the whole argument for making one.
+        if (err.status !== 429) {
+          setResults([]);
+          setNoMatch(false);
+        }
       }
     } finally {
       if (id === requestId.current) setLoading(false);
@@ -319,6 +325,7 @@ export default function App() {
     setServerSaved([...(data.savedItems || [])].reverse());
     setCart(data.cart || []);
     setAccountOpen(false);
+    setDemoLeft(null);
     reset();
     go(pendingSearch.current ? "chat" : "account/profile");
   }
@@ -340,6 +347,7 @@ export default function App() {
     setProfile(null);
     setServerSaved([]);
     setCart([]);
+    setDemoLeft(null);
     reset();
     go("chat");
   }
@@ -465,6 +473,8 @@ export default function App() {
                 reading={reading}
                 loading={loading}
                 error={error}
+                demoLeft={demoLeft}
+                onSignIn={() => setAccountOpen(true)}
                 onSend={send}
                 onReset={reset}
                 saved={saved}

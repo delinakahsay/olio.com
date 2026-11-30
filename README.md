@@ -44,6 +44,31 @@ Vite alone serves the frontend. Use `vercel dev` for frontend and serverless end
 - `SERP_API_KEY`: required for product search
 - `OPENAI_API_KEY`: optional for interpretation and ranking
 - `SUPABASE_URL` and `SUPABASE_SERVICE_KEY`: persistent account storage
+- `OLIO_DEMO_PER_VISITOR`: free searches one visitor gets per day before an account is asked for. Default 3.
+- `OLIO_DEMO_DAILY_MAX`: free searches the whole site gives per day. Default 120. Either of these set to 0 switches the demo off and restores the previous behaviour, where every search required a session.
+- `OLIO_DEMO_SALT`: salt for the visitor hash. The default works; setting it means the stored hashes cannot be reproduced by anyone who reads this file.
+
+## Searching without an account
+
+A signup wall in front of a product whose premise is "describe what you want
+in your own words" meant nobody could watch it work before being asked to
+register. Visitors now get a few searches first.
+
+Each free search spends a SerpAPI credit and real tokens, so there are two
+caps: one per visitor, which stops a single person looping, and one for the
+whole day, which stops a shared link emptying the quota and taking Olio down
+for people who do have accounts. The counters live in `demo_usage` and are
+incremented by `bump_demo_usage`, which does the arithmetic inside Postgres so
+two function instances in the same second cannot both read 9 and both write 10.
+They are counted before the agent runs, not after it succeeds, because a failed
+run has already spent the credit.
+
+If the counter cannot be reached, the demo closes rather than running uncapped.
+Apply `docs/supabase.sql` before deploying this, or anonymous search will
+return 503 and signed-in search will carry on unaffected.
+
+Demo turns carry a shorter history, run against no stored memory or saved
+items, and persist nothing.
 
 Without Supabase, `api/db.js` uses local JSON for development. Its production `/tmp` fallback is ephemeral and is not durable account storage. Existing authentication uses a single bearer token per user without expiry. This redesign does not replace it with a managed authentication service.
 

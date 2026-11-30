@@ -134,7 +134,58 @@ end $$;
 
 
 -- ---------------------------------------------------------------------------
--- 3. ROW LEVEL SECURITY
+-- 3. DEMO USAGE
+-- ---------------------------------------------------------------------------
+-- Anonymous visitors get a few searches before Olio asks for an account. Each
+-- one spends a SerpAPI credit and real tokens, so the count has to survive the
+-- function instance that wrote it, and two instances serving the same second
+-- must not both read 9 and both write 10. The arithmetic therefore happens in
+-- Postgres, not in Node.
+--
+-- Keys are either 'global:YYYY-MM-DD' for the day's budget, or
+-- 'v:<sha256 prefix>:YYYY-MM-DD' for one visitor. The hash is salted in the
+-- API, so nothing here can be walked back to an IP address.
+
+create table if not exists public.demo_usage (
+  key        text        primary key,
+  count      integer     not null default 0,
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists demo_usage_updated_idx on public.demo_usage (updated_at);
+
+-- Insert or increment in one statement, returning the new value. Splitting
+-- this into a read and a write is what would let the cap be overrun.
+create or replace function public.bump_demo_usage(k text)
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  total integer;
+begin
+  insert into public.demo_usage as d (key, count, updated_at)
+  values (k, 1, now())
+  on conflict (key) do update
+    set count = d.count + 1, updated_at = now()
+  returning d.count into total;
+  return total;
+end;
+$$;
+
+-- Rows stop being consulted the moment their day rolls over. Run this from the
+-- same cron job as purge_expired_sessions, or let it run on deploy.
+create or replace function public.purge_old_demo_usage()
+returns void
+language sql
+as $$
+  delete from public.demo_usage where updated_at < now() - interval '7 days';
+$$;
+
+
+-- ---------------------------------------------------------------------------
+-- 4. ROW LEVEL SECURITY
 -- ---------------------------------------------------------------------------
 -- This is the important part. A Supabase project's anon key is public by
 -- design, and PostgREST will happily serve any table that does not refuse it.
@@ -142,25 +193,30 @@ end $$;
 -- while the service_role key the API uses bypasses RLS entirely and keeps
 -- working. Do not add policies here unless you start querying from the browser.
 
-alter table public.users    enable row level security;
-alter table public.sessions enable row level security;
+alter table public.users      enable row level security;
+alter table public.sessions   enable row level security;
+alter table public.demo_usage enable row level security;
 
-alter table public.users    force row level security;
-alter table public.sessions force row level security;
+alter table public.users      force row level security;
+alter table public.sessions   force row level security;
+alter table public.demo_usage force row level security;
 
-revoke all on public.users    from anon, authenticated;
-revoke all on public.sessions from anon, authenticated;
-revoke all on function public.purge_expired_sessions() from anon, authenticated;
+revoke all on public.users      from anon, authenticated;
+revoke all on public.sessions   from anon, authenticated;
+revoke all on public.demo_usage from anon, authenticated;
+revoke all on function public.purge_expired_sessions()  from anon, authenticated;
+revoke all on function public.bump_demo_usage(text)     from anon, authenticated;
+revoke all on function public.purge_old_demo_usage()    from anon, authenticated;
 
 
 -- ---------------------------------------------------------------------------
--- 4. CHECK IT WORKED
+-- 5. CHECK IT WORKED
 -- ---------------------------------------------------------------------------
--- Expect: both tables listed, rowsecurity = true for each.
+-- Expect: all three tables listed, rowsecurity = true for each.
 --
 --   select tablename, rowsecurity
 --   from pg_tables
---   where schemaname = 'public' and tablename in ('users','sessions');
+--   where schemaname = 'public' and tablename in ('users','sessions','demo_usage');
 --
 -- Expect the users columns to be exactly:
 --   id, email, name, password_hash, salt, saved_items, cart, orders,
