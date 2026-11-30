@@ -46,7 +46,12 @@ const num = (v, dflt) => {
 function demoLimits() {
   return {
     perVisitor: num(process.env.OLIO_DEMO_PER_VISITOR, 3),
-    dailyMax: num(process.env.OLIO_DEMO_DAILY_MAX, 120),
+    // Deliberately low. One search here can fan out into several SerpAPI
+    // calls, and the free SerpAPI tier is about 100 a month in total, so a
+    // generous default would empty the month in an afternoon and take search
+    // down for account holders. Raise it once the real per-search cost on the
+    // current plan is known.
+    dailyMax: num(process.env.OLIO_DEMO_DAILY_MAX, 25),
     salt: process.env.OLIO_DEMO_SALT || "olio-demo",
   };
 }

@@ -45,7 +45,7 @@ Vite alone serves the frontend. Use `vercel dev` for frontend and serverless end
 - `OPENAI_API_KEY`: optional for interpretation and ranking
 - `SUPABASE_URL` and `SUPABASE_SERVICE_KEY`: persistent account storage
 - `OLIO_DEMO_PER_VISITOR`: free searches one visitor gets per day before an account is asked for. Default 3.
-- `OLIO_DEMO_DAILY_MAX`: free searches the whole site gives per day. Default 120. Either of these set to 0 switches the demo off and restores the previous behaviour, where every search required a session.
+- `OLIO_DEMO_DAILY_MAX`: free searches the whole site gives per day. Default 25. Either of these set to 0 switches the demo off and restores the previous behaviour, where every search required a session.
 - `OLIO_DEMO_SALT`: salt for the visitor hash. The default works; setting it means the stored hashes cannot be reproduced by anyone who reads this file.
 
 ## Searching without an account
@@ -66,6 +66,13 @@ run has already spent the credit.
 If the counter cannot be reached, the demo closes rather than running uncapped.
 Apply `docs/supabase.sql` before deploying this, or anonymous search will
 return 503 and signed-in search will carry on unaffected.
+
+Set `OLIO_DEMO_DAILY_MAX` against the SerpAPI plan rather than against what
+feels generous. One search can fan out into several SerpAPI calls, and the free
+tier is roughly 100 calls a month in total, so a daily cap in the hundreds would
+empty the month in an afternoon and leave account holders unable to search
+either. The default of 25 a day is still above a free tier; lower it, or move to
+a paid plan, before sharing the link widely.
 
 Demo turns carry a shorter history, run against no stored memory or saved
 items, and persist nothing.
