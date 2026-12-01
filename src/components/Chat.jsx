@@ -66,6 +66,8 @@ export default function Chat({
   noMatch,
   searches,
   sources = [],
+  demoLeft = null,
+  onSignIn,
 }) {
   const [draft, setDraft] = useState("");
   const [category, setCategory] = useState(preferences.category || "");
@@ -158,18 +160,32 @@ export default function Chat({
             {error && (
               <div className="error-message" role="alert">
                 {error}
-                <button
-                  className="text-button"
-                  onClick={() =>
-                    onSend(
-                      messages.filter((m) => m.role === "user").at(-1)?.text,
-                      { category, priceMax: budget, retry: true },
-                    )
-                  }
-                >
-                  Try again
-                </button>
+                {/* Offering "Try again" to someone whose free searches have
+                    run out just spends their click on the same refusal. */}
+                {demoLeft === 0 ? (
+                  <button className="text-button" onClick={onSignIn}>
+                    Create an account
+                  </button>
+                ) : (
+                  <button
+                    className="text-button"
+                    onClick={() =>
+                      onSend(
+                        messages.filter((m) => m.role === "user").at(-1)?.text,
+                        { category, priceMax: budget, retry: true },
+                      )
+                    }
+                  >
+                    Try again
+                  </button>
+                )}
               </div>
+            )}
+            {demoLeft !== null && demoLeft > 0 && (
+              <p className="demo-note">
+                {demoLeft} free {demoLeft === 1 ? "search" : "searches"} left.
+                No account needed yet.
+              </p>
             )}
             {/* A prose answer shows its sources beside the answer, since there
                 is no shortlist panel strip to hang them under. */}

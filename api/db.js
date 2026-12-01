@@ -58,9 +58,10 @@ async function readLocalDB() {
     const raw = await fs.readFile(DB_FILE, 'utf8');
     const data = JSON.parse(raw);
     if (!Array.isArray(data.sessions)) data.sessions = [];
+    if (!data.demoUsage || typeof data.demoUsage !== 'object') data.demoUsage = {};
     return data;
   } catch (err) {
-    if (err.code === 'ENOENT') return { users: [], sessions: [] };
+    if (err.code === 'ENOENT') return { users: [], sessions: [], demoUsage: {} };
     throw err;
   }
 }
@@ -293,8 +294,36 @@ async function deleteSessionsForUser(userId, exceptToken) {
   await writeLocalDB(db);
 }
 
+// --- demo usage ------------------------------------------------------------
+// Anonymous visitors get a few searches before they are asked for an account.
+// Each one spends a SerpAPI credit and real tokens, so the counter has to be
+// durable and the increment has to be atomic: two instances serving the same
+// second must not both read 9 and both write 10. Postgres does the arithmetic
+// in bump_demo_usage so the read and the write cannot be split.
+
+async function bumpDemoUsage(key) {
+  assertConfigured();
+  if (USE_SUPABASE) {
+    const out = await supabaseFetch('rpc/bump_demo_usage', {
+      method: 'POST',
+      body: JSON.stringify({ k: String(key) }),
+    });
+    const value = Array.isArray(out) ? out[0] : out;
+    const count = Number(value && typeof value === 'object' ? value.count : value);
+    if (!Number.isFinite(count)) {
+      throw new Error('bump_demo_usage returned no count; has docs/supabase.sql been applied?');
+    }
+    return count;
+  }
+  const db = await readLocalDB();
+  db.demoUsage[key] = (db.demoUsage[key] || 0) + 1;
+  await writeLocalDB(db);
+  return db.demoUsage[key];
+}
+
 module.exports = {
   USE_SUPABASE,
+  bumpDemoUsage,
   normalizeEmail,
   hashPassword,
   verifyPassword,

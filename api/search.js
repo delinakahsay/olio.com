@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const db = require("./db");
 const { runAgent } = require("./agent");
 
@@ -31,6 +32,112 @@ function joinOnce(message, gap) {
   return shared > 0.7 ? message : `${message} ${gap}`;
 }
 
+// A signup wall on a product whose whole pitch is "just describe what you
+// want" meant nobody could see the thing work before being asked to register.
+// These two numbers are the entire cost control: the first stops one person
+// looping, the second stops a shared link emptying the SerpAPI quota and
+// taking Olio down for people who do have accounts.
+const num = (v, dflt) => {
+  const parsed = Number(v);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : dflt;
+};
+// Read per call rather than at import, so the caps can be exercised without
+// reloading the module.
+function demoLimits() {
+  return {
+    perVisitor: num(process.env.OLIO_DEMO_PER_VISITOR, 3),
+    // Deliberately low. One search here can fan out into several SerpAPI
+    // calls, and the free SerpAPI tier is about 100 a month in total, so a
+    // generous default would empty the month in an afternoon and take search
+    // down for account holders. Raise it once the real per-search cost on the
+    // current plan is known.
+    dailyMax: num(process.env.OLIO_DEMO_DAILY_MAX, 25),
+    salt: process.env.OLIO_DEMO_SALT || "olio-demo",
+  };
+}
+
+const SIGN_IN = "Sign in to start shopping with Olio.";
+
+// Salted, so the table holds nothing that can be walked back to an address.
+// The user agent joins the IP because one office behind one NAT would
+// otherwise share a single allowance.
+function visitorKey(req, day, salt) {
+  const forwarded = String(req.headers?.["x-forwarded-for"] || "")
+    .split(",")[0]
+    .trim();
+  const ip = forwarded || req.socket?.remoteAddress || "unknown";
+  const agent = String(req.headers?.["user-agent"] || "");
+  const digest = crypto
+    .createHash("sha256")
+    .update(`${ip}|${agent}|${salt}`)
+    .digest("hex");
+  return `v:${digest.slice(0, 32)}:${day}`;
+}
+
+async function demoGate(req) {
+  const { perVisitor, dailyMax, salt } = demoLimits();
+  if (!perVisitor || !dailyMax) {
+    return { ok: false, status: 401, body: { error: SIGN_IN } };
+  }
+  const day = new Date().toISOString().slice(0, 10);
+
+  // Counted before the agent runs rather than after it succeeds. A failed run
+  // has already spent the credit and the tokens, so refunding it would hand
+  // anyone an uncapped loop by way of requests that fail.
+  let mine;
+  try {
+    mine = await db.bumpDemoUsage(visitorKey(req, day, salt));
+  } catch (error) {
+    // Without a durable counter there is no way to stop a shared link from
+    // draining the quota, so the demo closes rather than running uncapped.
+    console.error("Demo counter unavailable, demo closed:", error.message);
+    return {
+      ok: false,
+      status: 503,
+      body: { error: SIGN_IN, demo: true, demoClosed: true },
+    };
+  }
+  if (mine > perVisitor) {
+    return {
+      ok: false,
+      status: 429,
+      body: {
+        error: `That is the ${perVisitor} searches Olio gives without an account. Create one to keep going.`,
+        demo: true,
+        demoRemaining: 0,
+      },
+    };
+  }
+
+  // Only reached by a visitor still inside their own allowance, so one person
+  // cannot drain the day by retrying after being cut off.
+  let today;
+  try {
+    today = await db.bumpDemoUsage(`global:${day}`);
+  } catch (error) {
+    console.error("Demo counter unavailable, demo closed:", error.message);
+    return {
+      ok: false,
+      status: 503,
+      body: { error: SIGN_IN, demo: true, demoClosed: true },
+    };
+  }
+  if (today > dailyMax) {
+    return {
+      ok: false,
+      status: 429,
+      body: {
+        error:
+          "Olio has used up today's free searches. Create an account to keep going, or come back tomorrow.",
+        demo: true,
+        demoRemaining: 0,
+        demoClosed: true,
+      },
+    };
+  }
+  return { ok: true, remaining: Math.max(0, perVisitor - mine) };
+}
+
 module.exports = async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method not allowed" });
@@ -40,14 +147,18 @@ module.exports = async function handler(req, res) {
   const token = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
   let user = null;
   try {
-    user = (await db.getUserByToken(token)).user;
-    if (!token || !user) {
-      return res.status(401).json({ error: "Sign in to start shopping with Olio." });
-    }
+    user = token ? (await db.getUserByToken(token)).user : null;
   } catch {
     return res
       .status(503)
       .json({ error: "We could not verify your account. Please try again." });
+  }
+
+  let demo = null;
+  if (!user) {
+    const gate = await demoGate(req);
+    if (!gate.ok) return res.status(gate.status).json(gate.body);
+    demo = gate;
   }
 
   const body = req.body || {};
@@ -76,7 +187,7 @@ module.exports = async function handler(req, res) {
   const history = Array.isArray(body.history)
     ? body.history
         .filter((m) => m && typeof m.text === "string")
-        .slice(-12)
+        .slice(demo ? -6 : -12)
         .map((m) => ({
           role: m.role === "assistant" ? "assistant" : "user",
           content: str(m.text, 1200),
@@ -124,15 +235,15 @@ module.exports = async function handler(req, res) {
       model: MODEL,
       history,
       message,
-      memory: Array.isArray(user.memory) ? user.memory : [],
-      saved: Array.isArray(user.savedItems) ? user.savedItems : [],
+      memory: user && Array.isArray(user.memory) ? user.memory : [],
+      saved: user && Array.isArray(user.savedItems) ? user.savedItems : [],
       brief,
     });
 
     // Persist only when the agent actually added something. Capped so a long
     // relationship cannot turn the column into a transcript.
-    const before = Array.isArray(user.memory) ? user.memory : [];
-    if (out.memory && out.memory.length > before.length) {
+    const before = user && Array.isArray(user.memory) ? user.memory : [];
+    if (user && out.memory && out.memory.length > before.length) {
       try {
         await db.updateUser(user.id, { memory: out.memory.slice(-40) });
       } catch (err) {
@@ -142,6 +253,7 @@ module.exports = async function handler(req, res) {
     }
 
     return res.status(200).json({
+      ...(demo ? { demo: true, demoRemaining: demo.remaining } : null),
       mode: out.mode,
       // The UI shows this as the assistant's turn.
       summary: joinOnce(out.message, out.gap),

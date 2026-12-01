@@ -21,7 +21,10 @@ export function search(params, token) {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      authorization: "Bearer " + token,
+      // Signed out is a supported way to use Olio now. Sending "Bearer null"
+      // would make the server spend a session lookup to learn what the absent
+      // header already says.
+      ...(token ? { authorization: "Bearer " + token } : null),
     },
     body: JSON.stringify(payload),
   }).then(parseJson);

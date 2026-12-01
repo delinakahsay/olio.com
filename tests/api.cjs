@@ -241,13 +241,134 @@ test("profile changes require auth; password changes verify current password", a
   }
 });
 
-test("search rejects missing or invalid sessions before contacting providers", async () => {
-  assert.equal((await call(search, { query: "lamp" }, {})).code, 401);
-  assert.equal(
-    (await call(search, { query: "lamp" }, { authorization: "Bearer invalid" }))
-      .code,
-    401,
-  );
+// Asking for an account before anyone had seen the product work cost Olio
+// every first impression it got. These five fix the shape of the way out:
+// anonymous searching that cannot quietly empty the SerpAPI quota.
+const realBump = dbForSearch.bumpDemoUsage;
+function stubAgent() {
+  const original = global.fetch;
+  let upstream = 0;
+  global.fetch = async (url) => {
+    upstream += 1;
+    if (String(url).includes("openai"))
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { role: "assistant", content: "10." } }],
+        }),
+      };
+    return { ok: true, json: async () => ({ shopping_results: [] }) };
+  };
+  return {
+    calls: () => upstream,
+    restore() {
+      global.fetch = original;
+      dbForSearch.bumpDemoUsage = realBump;
+      delete process.env.OLIO_DEMO_PER_VISITOR;
+      delete process.env.OLIO_DEMO_DAILY_MAX;
+    },
+  };
+}
+
+test("a visitor with no account can search, and is counted as they do", async () => {
+  process.env.SERP_API_KEY = "test";
+  process.env.OPENAI_API_KEY = "test";
+  process.env.OLIO_DEMO_PER_VISITOR = "2";
+  process.env.OLIO_DEMO_DAILY_MAX = "100";
+  const agent = stubAgent();
+  const seen = [];
+  const counts = {};
+  dbForSearch.bumpDemoUsage = async (key) => {
+    seen.push(key);
+    counts[key] = (counts[key] || 0) + 1;
+    return counts[key];
+  };
+  try {
+    const r = await call(search, { query: "what is 5+5" }, {});
+    assert.equal(r.code, 200);
+    assert.equal(r.payload.demo, true);
+    assert.equal(r.payload.demoRemaining, 1);
+    // The visitor is counted before the day is. Reversing these would let
+    // somebody already past their own allowance spend the shared budget by
+    // retrying, which is the one thing the shared budget exists to stop.
+    assert.ok(seen[0].startsWith("v:"));
+    assert.ok(seen[1].startsWith("global:"));
+  } finally {
+    agent.restore();
+  }
+});
+
+test("a spent allowance asks for an account without touching the day's budget", async () => {
+  process.env.SERP_API_KEY = "test";
+  process.env.OPENAI_API_KEY = "test";
+  process.env.OLIO_DEMO_PER_VISITOR = "2";
+  process.env.OLIO_DEMO_DAILY_MAX = "100";
+  const agent = stubAgent();
+  const seen = [];
+  dbForSearch.bumpDemoUsage = async (key) => {
+    seen.push(key);
+    return key.startsWith("v:") ? 3 : 1;
+  };
+  try {
+    const r = await call(search, { query: "lamp" }, {});
+    assert.equal(r.code, 429);
+    assert.equal(r.payload.demoRemaining, 0);
+    assert.ok(/account/i.test(r.payload.error));
+    assert.ok(!seen.some((k) => k.startsWith("global:")));
+    assert.equal(agent.calls(), 0);
+  } finally {
+    agent.restore();
+  }
+});
+
+test("the day's budget stops everyone, not just the visitor who spent it", async () => {
+  process.env.SERP_API_KEY = "test";
+  process.env.OPENAI_API_KEY = "test";
+  process.env.OLIO_DEMO_PER_VISITOR = "5";
+  process.env.OLIO_DEMO_DAILY_MAX = "100";
+  const agent = stubAgent();
+  dbForSearch.bumpDemoUsage = async (key) => (key.startsWith("v:") ? 1 : 101);
+  try {
+    const r = await call(search, { query: "lamp" }, {});
+    assert.equal(r.code, 429);
+    assert.equal(r.payload.demoClosed, true);
+    assert.equal(agent.calls(), 0);
+  } finally {
+    agent.restore();
+  }
+});
+
+test("without a durable counter the demo closes rather than running uncapped", async () => {
+  process.env.SERP_API_KEY = "test";
+  process.env.OPENAI_API_KEY = "test";
+  const agent = stubAgent();
+  dbForSearch.bumpDemoUsage = async () => {
+    throw new Error("relation demo_usage does not exist");
+  };
+  try {
+    const r = await call(search, { query: "lamp" }, {});
+    assert.equal(r.code, 503);
+    assert.equal(r.payload.demoClosed, true);
+    // Failing open here would mean a shared link could empty the quota the
+    // moment the migration had not been applied.
+    assert.equal(agent.calls(), 0);
+  } finally {
+    agent.restore();
+  }
+});
+
+test("the demo can be switched off, and then a session is required again", async () => {
+  process.env.OLIO_DEMO_DAILY_MAX = "0";
+  try {
+    assert.equal((await call(search, { query: "lamp" }, {})).code, 401);
+    assert.equal(
+      (await call(search, { query: "lamp" }, { authorization: "Bearer invalid" }))
+        .code,
+      401,
+    );
+  } finally {
+    delete process.env.OLIO_DEMO_DAILY_MAX;
+  }
 });
 
 // The web tool is the newest way to reintroduce the oldest bug: a confident
